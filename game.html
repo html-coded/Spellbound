@@ -889,6 +889,53 @@
                 console.error("Unable to toggle fullscreen mode.", error);
             }
         }
+        const spriteCache = new Map();
+        const spriteFileExtensions = [".png", ".webp", ".jpg", ".jpeg"];
+
+        function getSprite(category, name) {
+            const cacheKey = `${category}/${name}`;
+            let image = spriteCache.get(cacheKey);
+            if (!image) {
+                image = new Image();
+                const names = [...new Set([name, name.toLowerCase()])];
+                const candidates = names.flatMap(spriteName =>
+                    spriteFileExtensions.map(extension =>
+                        new URL(
+                            `assets/${encodeURIComponent(category)}/${encodeURIComponent(spriteName)}${extension}`,
+                            document.baseURI
+                        ).href
+                    )
+                );
+                if (category === "player" && name === "wizard-king") {
+                    candidates.push(...spriteFileExtensions.map(extension =>
+                        new URL(`assets/wizard-king${extension}`, document.baseURI).href));
+                }
+                let candidateIndex = 0;
+                image.addEventListener("load", () => {
+                    image.dataset.loadedFrom = candidates[candidateIndex];
+                }, { once: true });
+                image.addEventListener("error", () => {
+                    candidateIndex++;
+                    if (candidateIndex < candidates.length) {
+                        image.src = candidates[candidateIndex];
+                    } else {
+                        console.warn(
+                            `Could not load a sprite for ${cacheKey}; keeping the built-in game art.`
+                        );
+                    }
+                }, { once: false });
+                image.src = candidates[0];
+                spriteCache.set(cacheKey, image);
+            }
+            return image.complete && image.naturalWidth > 0 ? image : null;
+        }
+
+        function drawSprite(image, x, y, width, height) {
+            const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
+            const drawWidth = image.naturalWidth * scale;
+            const drawHeight = image.naturalHeight * scale;
+            ctx.drawImage(image, x - drawWidth / 2, y - drawHeight / 2, drawWidth, drawHeight);
+        }
 
         let gameState = 'MENU'; // 'MENU', 'CONTROLS', 'DIFFICULTY', 'AUDIO', 'PLAYING', 'PAUSED', 'INTERMISSION', 'SKILLTREE', 'MILESTONE_REWARD', 'GAMEOVER', 'VICTORY'
         let runElapsedMs = 0;
@@ -961,6 +1008,7 @@
             vampire: 4700,
             reaper: 5000,
             loki: 5200,
+            mrTime: 10000,
             leprechaun: 100000,
             champion: 5100,
             king: 10100
@@ -998,6 +1046,7 @@
             vampire: 45,
             reaper: 60,
             loki: 35,
+            mrTime: 100,
             champion: 200,
             leprechaun: 15,
             king: 1000,
@@ -1037,6 +1086,8 @@
         let showBuildModal = false;
         let intermissionFrames = 30 * 60;
         let waitingForKeyRebind = null;
+        let timeFrozen = false;
+        let timeFreezeElapsedMs = 0;
 
         const controlDefinitions = [
             { key: 'up', label: "Move Up", defaultKey: 'w' },
@@ -1049,6 +1100,7 @@
             { key: 'spell4', label: "Spell 4 (Arcane)", defaultKey: '4' },
             { key: 'spell5', label: "Spell 5 (Doom)", defaultKey: '5' },
             { key: 'spell6', label: "Spell 6 (Inferno)", defaultKey: '6' },
+            { key: 'timeFreeze', label: "Toggle Time Freeze", defaultKey: 'g' },
             { key: 'pause', label: "Pause / Play", defaultKey: 'p' },
             { key: 'build', label: "Build Menu", defaultKey: 'b' },
             { key: 'skilltree', label: "Skill Tree", defaultKey: 't' },
@@ -1127,6 +1179,8 @@
         let onlineCoopProcessedShotIds = new Set();
         let onlineCoopProcessedAttackIds = new Set();
         let onlineCoopGeneratedAttackIds = new Set();
+        let onlineCoopProcessedDefenseBuildIds = new Set();
+        let onlineDefenseBuildEvents = [];
         let onlineCoopDamageEvents = [];
         let onlineCombatSpawned = false;
         let onlineMatchWon = false;
@@ -2315,7 +2369,7 @@
         function updateOnlinePenaltyCountdown() {
             const countdown = document.getElementById("online-penalty-countdown");
             if (onlinePenaltyUntil <= Date.now()) {
-                countdown.hidden = true;
+                if (!countdown.hidden) countdown.hidden = true;
                 lastOnlinePenaltyText = "";
                 return;
             }
@@ -2323,7 +2377,7 @@
             const minutes = Math.floor(remainingSeconds / 60);
             const seconds = remainingSeconds % 60;
             const text = `Multiplayer wait: ${minutes}:${String(seconds).padStart(2, "0")}`;
-            countdown.hidden = false;
+            if (countdown.hidden) countdown.hidden = false;
             if (text !== lastOnlinePenaltyText) {
                 countdown.textContent = text;
                 lastOnlinePenaltyText = text;
@@ -2890,6 +2944,8 @@
             onlineCoopProcessedShotIds.clear();
             onlineCoopProcessedAttackIds.clear();
             onlineCoopGeneratedAttackIds.clear();
+            onlineCoopProcessedDefenseBuildIds.clear();
+            onlineDefenseBuildEvents = [];
             onlineCoopDamageEvents = [];
             onlineCombatSpawned = false;
             onlineEliminationHandled = false;
@@ -2914,7 +2970,7 @@
                     document.getElementById("online-match-status").textContent =
                         `Game sync error: ${error.message || "Connection lost."}`;
                 });
-            }, 500);
+            }, 1000);
             syncOnlineGame().catch(error => {
                 console.error("Multiplayer game sync failed.", error);
             });
@@ -3004,7 +3060,9 @@
 
         function syncOnlineCoopWorld(players) {
             const activePlayers = players
-                .filter(participant => participant.is_alive && participant.stage === "combat")
+                .filter(participant => participant.is_alive &&
+                    participant.stage === "combat" &&
+                    !participant.game_state?.paused)
                 .map(participant => participant.user_id);
             onlineCoopWorldHostId = activePlayers.includes(onlineMatchHostId)
                 ? onlineMatchHostId
@@ -3019,6 +3077,7 @@
             const world = worldHost?.game_state?.coop_world;
             if (!world) return;
 
+            receiveOnlineCoopDefenseBuilds(players);
             if (worldHost.user_id === communityUser.id &&
                 onlineCoopWorldHostId === communityUser.id) {
                 receiveOnlineCoopPlayerShots(players);
@@ -3030,12 +3089,14 @@
 
         function getOnlineCoopTarget(fromX, fromY) {
             const candidates = [];
-            if (onlineLocalStage === "combat" && player.hp > 0) {
+            if (onlineLocalStage === "combat" && player.hp > 0 &&
+                !isOnlinePauseActive()) {
                 candidates.push({ user_id: communityUser?.id, x: player.x, y: player.y });
             }
             onlineRemotePlayers.forEach(participant => {
                 const state = participant.game_state;
                 if (!participant.is_alive || participant.stage !== "combat" ||
+                    participant.game_state?.paused ||
                     !Number.isFinite(Number(state?.x)) || !Number.isFinite(Number(state?.y))) return;
                 candidates.push({
                     user_id: participant.user_id,
@@ -3075,14 +3136,61 @@
             intermissionFrames = Number(world.intermission_frames) || 0;
             if (Array.isArray(world.gas_clouds)) gasClouds = world.gas_clouds;
             if (Array.isArray(world.health_oranges)) healthOranges = world.health_oranges;
+            if (Array.isArray(world.defenses)) {
+                defenses = world.defenses.map(defense =>
+                    Object.assign(
+                        new DefenseStructure(defense.type, Number(defense.x), Number(defense.y)),
+                        defense
+                    ));
+            }
             if (Array.isArray(world.enemy_projectiles)) {
                 projectiles = projectiles.filter(projectile => !projectile.isEnemyProjectile)
                     .concat(world.enemy_projectiles);
+            }
+            if (isOnlinePauseActive()) {
+                pauseReturnState = world.phase === "intermission"
+                    ? "INTERMISSION"
+                    : "PLAYING";
+                return;
+            }
+            if (gameState === "SKILLTREE") {
+                skillTreeReturnState = world.phase === "intermission"
+                    ? "INTERMISSION"
+                    : "PLAYING";
+                return;
             }
             if (world.phase === "intermission" && gameState === "PLAYING") {
                 gameState = "INTERMISSION";
             } else if (world.phase === "playing" && gameState === "INTERMISSION") {
                 gameState = "PLAYING";
+            }
+        }
+
+        function receiveOnlineCoopDefenseBuilds(players) {
+            const now = Date.now();
+            for (const participant of players) {
+                if (participant.user_id === communityUser.id) continue;
+                const builds = participant.game_state?.defense_builds;
+                if (!Array.isArray(builds)) continue;
+                for (const build of builds) {
+                    if (!build.id || onlineCoopProcessedDefenseBuildIds.has(build.id)) continue;
+                    onlineCoopProcessedDefenseBuildIds.add(build.id);
+                    const createdAt = Number(build.created_at);
+                    if (onlineCoopWorldHostId !== communityUser.id ||
+                        !Number.isFinite(createdAt) || now - createdAt > 15000 ||
+                        !Object.prototype.hasOwnProperty.call(defenseCosts, build.type) ||
+                        !Number.isFinite(Number(build.x)) ||
+                        !Number.isFinite(Number(build.y)) ||
+                        getDefenseCount(build.type) >= defenseLimits[build.type]) continue;
+                    defenses.push(new DefenseStructure(
+                        build.type,
+                        Math.max(0, Math.min(getMapWidth(), Number(build.x))),
+                        Math.max(0, Math.min(getMapHeight(), Number(build.y)))
+                    ));
+                }
+            }
+            if (onlineCoopProcessedDefenseBuildIds.size > 2000) {
+                onlineCoopProcessedDefenseBuildIds.clear();
             }
         }
 
@@ -3102,6 +3210,7 @@
                         onlineCoopProcessedShotIds.add(shot.id);
                         continue;
                     }
+
                     const ageFrames = Math.max(0, now - createdAt) / (1000 / 60);
                     projectiles.push({
                         x: Number(shot.x) + Number(shot.vx) * ageFrames,
@@ -3124,6 +3233,22 @@
 
         function receiveOnlineCoopAttacks(world) {
             if (onlineLocalStage !== "combat") return;
+            if (isOnlinePauseActive()) {
+                for (const projectile of world.enemy_projectiles || []) {
+                    if (projectile.target_user_id === communityUser.id && projectile.id) {
+                        onlineCoopProcessedAttackIds.add(projectile.id);
+                    }
+                }
+                for (const event of world.damage_events || []) {
+                    if (event.user_id === communityUser.id && event.id) {
+                        onlineCoopProcessedAttackIds.add(event.id);
+                    }
+                }
+                if (onlineCoopProcessedAttackIds.size > 2000) {
+                    onlineCoopProcessedAttackIds.clear();
+                }
+                return;
+            }
             const now = Date.now();
             for (const projectile of world.enemy_projectiles || []) {
                 if (projectile.target_user_id !== communityUser.id ||
@@ -3169,8 +3294,13 @@
                 enemies_remaining: enemiesRemainingInWave,
                 wave_timer: waveTimer,
                 intermission_frames: intermissionFrames,
-                phase: gameState === "INTERMISSION" ? "intermission" : "playing",
+                phase: gameState === "INTERMISSION" ||
+                    (isOnlinePauseActive() && pauseReturnState === "INTERMISSION")
+                    ? "intermission"
+                    : "playing",
                 enemies: enemies.map(enemy => ({ ...enemy })),
+                defenses: defenses.filter(defense => !defense.broken)
+                    .map(defense => ({ ...defense })),
                 enemy_projectiles: projectiles
                     .filter(projectile => projectile.isEnemyProjectile)
                     .map(projectile => ({ ...projectile })),
@@ -3262,6 +3392,16 @@
                 const projectiles = Array.isArray(participant.game_state?.projectiles)
                     ? participant.game_state.projectiles
                     : [];
+                if (isOnlinePauseActive()) {
+                    projectiles.forEach(projectile => {
+                        if (!projectile.id) return;
+                        onlineRemoteProjectilePositions.set(
+                            `${participant.user_id}:${projectile.id}`,
+                            { checkedAt: now }
+                        );
+                    });
+                    return;
+                }
                 projectiles.forEach(projectile => {
                     if (!projectile.id || onlineProcessedProjectileIds.has(projectile.id)) return;
                     const key = `${participant.user_id}:${projectile.id}`;
@@ -3328,13 +3468,15 @@
             }
             const now = Date.now();
             const publishInterval = onlineMode === "co-op" &&
-                onlineCoopWorldHostId === communityUser.id ? 500 : 200;
+                onlineCoopWorldHostId === communityUser.id ? 800 : 400;
             if (!force && now - onlineLastStatePublishAt < publishInterval) return;
             onlineLastStatePublishAt = now;
             onlineStatePublishInProgress = true;
             const projectiles = onlineLocalStage === "combat"
                 ? projectilesForOnlineState()
                 : [];
+            onlineDefenseBuildEvents = onlineDefenseBuildEvents
+                .filter(build => now - build.created_at < 15000);
             const coopWorld = onlineMode === "co-op" &&
                 onlineCoopWorldHostId === communityUser.id
                 ? getOnlineCoopWorldSnapshot()
@@ -3349,7 +3491,9 @@
                             aim_angle: getPlayerAimAngle(),
                             hp: Math.max(0, player.hp),
                             max_hp: player.maxHp,
+                            paused: isOnlinePauseActive(),
                             appearance: { ...characterAppearance },
+                            defense_builds: onlineDefenseBuildEvents.map(build => ({ ...build })),
                             projectiles,
                             updated_at: now,
                             ...(coopWorld ? { coop_world: coopWorld } : {})
@@ -3578,10 +3722,18 @@
         }
 
         function syncCommunitySidebar() {
-            document.getElementById("community-sidebar").hidden =
+            const communityHidden =
                 gameState !== "COMMUNITY" || !communitySidebarOpen || communityOpen;
-            document.getElementById("multiplayer-sidebar").hidden =
+            const multiplayerHidden =
                 gameState !== "MULTIPLAYER" || !multiplayerSidebarOpen || communityOpen;
+            const communitySidebar = document.getElementById("community-sidebar");
+            const multiplayerSidebar = document.getElementById("multiplayer-sidebar");
+            if (communitySidebar.hidden !== communityHidden) {
+                communitySidebar.hidden = communityHidden;
+            }
+            if (multiplayerSidebar.hidden !== multiplayerHidden) {
+                multiplayerSidebar.hidden = multiplayerHidden;
+            }
         }
 
         function showCommunityView(view) {
@@ -3783,6 +3935,13 @@
         let unlockedSkillTiers = { 1: true, 2: false, 3: false, 4: false, 5: false };
         let selectedSkillTier = 1;
         let skillTreeReturnState = 'PLAYING';
+        let pauseReturnState = 'PLAYING';
+
+        function isOnlinePauseActive() {
+            return gameState === "PAUSED" ||
+                (gameState === "CONTROLS" && controlsReturnState === "PAUSED") ||
+                (gameState === "AUDIO" && audioReturnState === "PAUSED");
+        }
 
         function isTextEntryTarget(target) {
             return target instanceof HTMLElement &&
@@ -3868,11 +4027,14 @@
                 else devCodeInput.focus();
             } else if (keyLower === keybinds.fullscreen) {
                 toggleFullscreen();
-            } else if (keyLower === keybinds.pause && (gameState === 'PLAYING' || gameState === 'PAUSED')) {
+            } else if (keyLower === keybinds.timeFreeze) {
+                toggleTimeFreeze();
+            } else if (keyLower === keybinds.pause &&
+                ['PLAYING', 'INTERMISSION', 'PAUSED'].includes(gameState)) {
                 togglePause();
-            } else if (!onlineMatchId && keyLower === keybinds.build &&
+            } else if (keyLower === keybinds.build &&
                 (gameState === 'PLAYING' || gameState === 'INTERMISSION')) {
-                showBuildModal = !showBuildModal;
+                openBuildMenu();
             } else if (keyLower === keybinds.skilltree && (gameState === 'PLAYING' || gameState === 'INTERMISSION')) {
                 openSkillShop();
             }
@@ -4225,6 +4387,8 @@
 
             { hp: 9500, maxHp: 9500, speed: 1.5, radius: 30, color: "#f3f321", type: "Rival Loki", model: "loki" },
 
+            { hp: 10000, maxHp: 10000, speed: 3, radius: 30, color: "#979797", type: "Rival Mr Time", model: "mrTime" },
+
             { hp: 10000, maxHp: 10000, speed: 1.2, radius: 42, color: "#1e289d", type: "Rival Champion", model: "champion" },
             // Dark blue
             { hp: 4000, maxHp: 4000, speed: 1, radius: 10, color: "#29906d", type: "Rival Leprechaun", model: "leprechaun" },
@@ -4262,6 +4426,7 @@
             { model: "vampire", name: "Vampire", color: "#000000", appearance: "Pale-faced figure in a black cloak with a red-lined collar and fangs.", behavior: "A swift melee hunter that drains health to heal itself." },
             { model: "reaper", name: "Reaper", color: "#836281", appearance: "Hooded purple-gray wraith carrying a long curved scythe.", behavior: "Pursues you and steals life with powerful scythe strikes." },
             { model: "loki", name: "Loki", color: "#f3f321", appearance: "Green-and-gold trickster with a horned crown.", behavior: "Uses magic bolts and blinks around the battlefield to evade attacks." },
+            { model: "mrTime", name: "Mr Time", color: "#979797", appearance: "a clock that tells time", behavior: "Stuns the player, and can stop time to deal damage." },
             { model: "champion", name: "Champion", color: "#1e289d", appearance: "Huge dark-blue warrior with a gold crown and shoulder guard.", behavior: "Fires powerful golden shots that explode over a wide area; dangerous up close too." },
             { model: "leprechaun", name: "Leprechaun", color: "#29906d", appearance: "Tiny green figure wearing a tall hat and carrying a gold pot.", behavior: "Runs quickly; killing it drops a pot that grants a large gold reward." },
             { model: "king", name: "Enemy King", color: "#7e22ce", appearance: "Purple-robed ruler with a pale face and tall gold crown.", behavior: "The final boss; repeatedly summons extra enemies into the fight." }
@@ -4324,6 +4489,7 @@
             vampire: 3,
             reaper: 3,
             loki: 2,
+            mrTime: 0.1,
 
             champion: 0,
             // big, medium speed, and medium health
@@ -4383,10 +4549,46 @@
         }
 
         function togglePause() {
-            if (gameState === 'PLAYING') gameState = 'PAUSED';
-            else if (gameState === 'PAUSED') gameState = 'PLAYING';
+            if (gameState === 'PLAYING' || gameState === 'INTERMISSION') {
+                pauseReturnState = gameState;
+                gameState = 'PAUSED';
+            } else if (gameState === 'PAUSED') {
+                gameState = pauseReturnState;
+            }
             showBuildModal = false;
-            
+            if (onlineMatchId) {
+                publishOnlineGameState(true).catch(error => {
+                    console.error("Could not publish online pause state.", error);
+                });
+            }
+        }
+
+        function toggleTimeFreeze() {
+            if (onlineMatchId ||
+                !["PLAYING", "INTERMISSION"].includes(gameState)) return;
+
+            if (!timeFrozen) {
+                timeFrozen = true;
+                timeFreezeElapsedMs = 0;
+                leaderboardEligibleThisRun = false;
+                return;
+            }
+
+            timeFrozen = false;
+            for (const enemy of enemies) {
+                if (enemy.lastShot > 0) enemy.lastShot += timeFreezeElapsedMs;
+            }
+            for (const defense of defenses) {
+                if (defense.lastShot > 0) defense.lastShot += timeFreezeElapsedMs;
+            }
+            if (player.stunnedUntil > Date.now()) {
+                player.stunnedUntil += timeFreezeElapsedMs;
+            }
+            timeFreezeElapsedMs = 0;
+        }
+
+        function isTimeFreezeActive() {
+            return timeFrozen && !onlineMatchId;
         }
 
         function openControlsMenu(returnState) {
@@ -4405,19 +4607,22 @@
             startNewGame();
         }
 
+        function canUseEnemyStageUpgrades() {
+            return !onlineMatchId || onlineMode === "co-op" || onlineLocalStage === "easy";
+        }
+
         function openBuildMenu() {
-            if (!onlineMatchId && (gameState === 'PLAYING' || gameState === 'INTERMISSION')) {
-                gameState = 'PAUSED';
-                showBuildModal = false;
-            }
+            if (!["PLAYING", "INTERMISSION"].includes(gameState) ||
+                !canUseEnemyStageUpgrades()) return;
+            showBuildModal = !showBuildModal;
         }
 
         function openSkillShop() {
-            if (!onlineMatchId && (gameState === 'PLAYING' || gameState === 'INTERMISSION')) {
-                skillTreeReturnState = gameState;
-                gameState = 'SKILLTREE';
-                showBuildModal = false;
-            }
+            if (!["PLAYING", "INTERMISSION"].includes(gameState) ||
+                !canUseEnemyStageUpgrades()) return;
+            skillTreeReturnState = gameState;
+            gameState = 'SKILLTREE';
+            showBuildModal = false;
         }
 
         function closeSkillTree() {
@@ -4484,6 +4689,7 @@
                 { unlockRound: 30, weight: 4, hp: 8500, maxHp: 8500, speed: 1.5, radius: 33, color: "#000000", type: "Rival Vampire", model: "vampire" },
                 { unlockRound: 32, weight: 4, hp: 9000, maxHp: 9000, speed: 1.5, radius: 30, color: "#836281", type: "Rival Reaper", model: "reaper" },
                 { unlockRound: 36, weight: 4, hp: 9500, maxHp: 9500, speed: 1.5, radius: 30, color: "#f3f321", type: "Rival Loki", model: "loki" },
+                { unlockRound: 38, weight: 1, hp: 10000, maxHp: 10000, speed: 3, radius: 30, color: "#979797", type: "Rival Mr Time", model: "mrTime" },
             ];
             const eligibleVariants = enemyVariants.filter(enemy =>
                 adventureMode || enemy.unlockRound <= currentRound);
@@ -4582,7 +4788,7 @@
                 }
             }
 
-            update(deltaTime, frameScale = deltaTime / (1000 / 60)) {
+            update(deltaTime, frameScale = deltaTime / (1000 / 60), target, devilEnemies = []) {
                 this.speed = this.baseSpeed;
 
                 defenses.forEach(def => {
@@ -4598,9 +4804,12 @@
                     }
                 });
 
-                this.isCorrupted = this.model !== "devil" && enemies.some(enemy =>
-                    enemy !== this && enemy.model === "devil" &&
-                    Math.hypot(this.x - enemy.x, this.y - enemy.y) <= 190);
+                this.isCorrupted = this.model !== "devil" && devilEnemies.some(enemy => {
+                    if (enemy === this) return false;
+                    const dx = this.x - enemy.x;
+                    const dy = this.y - enemy.y;
+                    return dx * dx + dy * dy <= 190 * 190;
+                });
                 if (this.isCorrupted) {
                     this.speed *= 1.3;
                     this.contactDamage = this.baseContactDamage * 1.4;
@@ -4608,7 +4817,7 @@
                     this.contactDamage = this.baseContactDamage;
                 }
 
-                const target = onlineMatchId && onlineMode === "co-op"
+                target ||= onlineMatchId && onlineMode === "co-op"
                     ? getOnlineCoopTarget(this.x, this.y)
                     : { user_id: null, x: player.x, y: player.y };
                 let angle = Math.atan2(target.y - this.y, target.x - this.x);
@@ -4653,6 +4862,14 @@
                         this.teleportCooldownMs = 4200;
                         angle = Math.atan2(target.y - this.y, target.x - this.x);
                         distanceToPlayer = Math.hypot(target.x - this.x, target.y - this.y);
+                    }
+                }
+
+                if (this.model === "mrTime") {
+                    this.stunPlayerCooldownMs -= deltaTime;
+                    if (this.stunPlayerCooldownMs <= 0 && distanceToPlayer > 180) {
+                        stunPlayer(2000);
+                        this.stunPlayerCooldownMs = 5000; // Set cooldown period
                     }
                 }
                 this.facingAngle = angle;
@@ -4765,6 +4982,12 @@
                 ctx.fill();
 
                 const r = this.radius;
+                const modelKey = this.model.toLowerCase();
+                const sprite = getSprite("enemies", this.model);
+                if (sprite) {
+                    const size = r * 3;
+                    drawSprite(sprite, 0, 0, size, size);
+                } else {
                 const polygon = (points, fill, stroke = "#111827", lineWidth = 2) => {
                     ctx.beginPath();
                     ctx.moveTo(points[0][0], points[0][1]);
@@ -4806,7 +5029,6 @@
                     ctx.stroke();
                 };
 
-                const modelKey = this.model.toLowerCase();
                 switch (modelKey) {
                     case "footman":
                         polygon([[-r * 0.65, -r * 0.45], [r * 0.65, -r * 0.45], [r * 0.5, r * 0.7], [-r * 0.5, r * 0.7]], this.color);
@@ -5108,6 +5330,9 @@
                         line([[r * 0.75, -r * 0.45], [r * 0.75, r * 0.7]], "#facc15", 3);
                         circle(r * 0.75, -r * 0.48, r * 0.12, "#a855f7", "#e9d5ff");
                         break;
+                    case "mrtime":
+                        circle(0, -r * 0.62, r * 0.34, "#000000", "#000000");
+                        break;
                     case "leprechaun":
                         polygon([[-r * 0.5, -r * 0.1], [r * 0.5, -r * 0.1], [r * 0.42, r * 0.75], [-r * 0.42, r * 0.75]], "#15803d", "#14532d");
                         circle(0, -r * 0.45, r * 0.38, "#fed7aa");
@@ -5177,6 +5402,7 @@
                     ctx.moveTo(-r * 0.36, -r * 0.08);
                     ctx.lineTo(-r * 0.18, -r * 0.2);
                     ctx.stroke();
+                }
                 }
                 ctx.shadowBlur = 0;
                 ctx.shadowOffsetX = 0;
@@ -5285,6 +5511,14 @@
                 ctx.save();
                 ctx.translate(this.x, this.y);
 
+                const sprite = getSprite("defenses", this.type);
+                if (sprite) {
+                    const size = this.radius * 2;
+                    drawSprite(sprite, 0, 0, size, size);
+                    ctx.restore();
+                    return;
+                }
+
                 if (this.type === 'bushes') {
                     ctx.beginPath();
                     ctx.arc(0, 0, this.radius, 0, Math.PI * 2);
@@ -5344,8 +5578,14 @@
         }
 
         function createExplosion(x, y, color, count = 6) {
-            while (particles.length + count > 300) particles.shift();
+            const particleLimit = onlineMatchId ? 160 : 300;
+            while (particles.length + count > particleLimit) particles.shift();
             for (let i = 0; i < count; i++) particles.push(new Particle(x, y, color));
+        }
+
+        function stunPlayer(durationMs) {
+            player.stunnedUntil = Date.now() + durationMs;
+            playSoundEffect(220, 0.2, 0.1, "sawtooth");
         }
 
         function applyPlayerDamage(damage) {
@@ -5537,6 +5777,9 @@
         function startNewGame() {
             runElapsedMs = 0;
             runTimerActive = true;
+            pauseReturnState = 'PLAYING';
+            timeFrozen = false;
+            timeFreezeElapsedMs = 0;
             player.hp = 100; player.maxHp = 100; player.mana = 100;
             player.gold = 500;
             devMenuOpen = false;
@@ -5594,7 +5837,9 @@
         function updateOnlineCombat(deltaTime, frameScale) {
             const now = Date.now();
             const activeSpell = spells[currentSpellKey];
-            if (mouse.down && !showBuildModal && now - lastShotTime > activeSpell.cooldown &&
+            if (mouse.down && !["PAUSED", "SKILLTREE"].includes(gameState) &&
+                !showBuildModal && !merchantPanelOpen &&
+                now - lastShotTime > activeSpell.cooldown &&
                 player.mana >= activeSpell.manaCost) {
                 player.mana -= activeSpell.manaCost;
                 lastShotTime = now;
@@ -5647,6 +5892,8 @@
 
         function updateGame(deltaTime) {
             const frameScale = deltaTime / (1000 / 60);
+            const timeFreezeActive = isTimeFreezeActive();
+            if (timeFreezeActive) timeFreezeElapsedMs += deltaTime;
             animTimer += 0.05 * frameScale;
             if (infiniteCoinsEnabled) player.gold = Number.MAX_SAFE_INTEGER;
             projectileShieldRemainingMs = Math.max(0, projectileShieldRemainingMs - deltaTime);
@@ -5659,8 +5906,12 @@
             if (keys[keybinds.right]) dx += 1;
             if (dx !== 0 && dy !== 0) { dx *= 0.7071; dy *= 0.7071; }
 
-            player.x += dx * currentSpeed * frameScale;
-            player.y += dy * currentSpeed * frameScale;
+            const allowLocalInput = !["PAUSED", "SKILLTREE"].includes(gameState) &&
+                !showBuildModal && !merchantPanelOpen;
+            if (allowLocalInput) {
+                player.x += dx * currentSpeed * frameScale;
+                player.y += dy * currentSpeed * frameScale;
+            }
             player.x = Math.max(player.radius, Math.min(getMapWidth() - player.radius, player.x));
             player.y = Math.max(player.radius, Math.min(getMapHeight() - player.radius, player.y));
 
@@ -5693,7 +5944,7 @@
 
             const onlineCoopFollower = onlineMatchId && onlineMode === "co-op" &&
                 onlineCoopWorldHostId !== communityUser?.id;
-            if (!onlineCoopFollower) {
+            if (!onlineCoopFollower && !timeFreezeActive) {
                 defenses.forEach(def => def.update(frameScale));
                 defenses = defenses.filter(def => !def.broken);
 
@@ -5771,7 +6022,7 @@
             const now = Date.now();
             const activeSpell = spells[currentSpellKey];
             const freeSpells = freeSpellsEnabled && !onlineMatchId;
-            if (mouse.down && !showBuildModal && !merchantPanelOpen &&
+            if (allowLocalInput && mouse.down &&
                 (freeSpells || now - lastShotTime > activeSpell.cooldown)) {
                 const spellDamageRank = getSkillEffect('spellDamageRank');
                 let damageMultiplier = 1 + getSkillEffect('spellDamage');
@@ -5818,7 +6069,8 @@
                         x: muzzle.x, y: muzzle.y, angle,
                         range: spell.coneRange, halfAngle: spell.coneHalfAngle,
                         remainingMs: spell.flameDurationMs,
-                        color: spell.color, isInfernoFlame: true
+                        color: spell.color, isInfernoFlame: true,
+                        isPlayerProjectile: true
                     };
                     projectiles.push(flame);
                     if (sidekickUnlocked) {
@@ -5840,6 +6092,7 @@
                     radius: spell.radius,
                     color: spell.color,
                     damage: dmg,
+                    isPlayerProjectile: true,
                     piercesRemaining: getSkillEffect('piercingRank') > 0
                         ? Math.pow(2, getSkillEffect('piercingRank') - 1)
                         : 0,
@@ -5888,6 +6141,10 @@
 
             for (let i = projectiles.length - 1; i >= 0; i--) {
                 let p = projectiles[i];
+                const isPlayerProjectile = p.isPlayerProjectile ||
+                    (!p.isEnemyProjectile && !p.isCatapultBoulder &&
+                        !p.isGasCanister && !p.isEnemyGasCanister);
+                if (timeFreezeActive && !isPlayerProjectile) continue;
                 if (onlineCoopFollower) {
                     if (p.isEnemyProjectile) continue;
                     if (p.isInfernoFlame) {
@@ -5966,6 +6223,7 @@
                     continue;
                 }
                 if (p.isInfernoFlame) {
+                    if (timeFreezeActive) continue;
                     p.remainingMs -= deltaTime;
                     if (p.remainingMs <= 0) {
                         projectiles.splice(i, 1);
@@ -6075,7 +6333,7 @@
                 }
             }
 
-            for (let i = gasClouds.length - 1; i >= 0; i--) {
+            if (!timeFreezeActive) for (let i = gasClouds.length - 1; i >= 0; i--) {
                 const cloud = gasClouds[i];
                 const elapsedMs = Math.min(deltaTime, cloud.remainingMs);
                 cloud.remainingMs -= deltaTime;
@@ -6104,7 +6362,7 @@
                 if (cloud.remainingMs <= 0) gasClouds.splice(i, 1);
             }
 
-            for (let i = healthOranges.length - 1; i >= 0; i--) {
+            if (!timeFreezeActive) for (let i = healthOranges.length - 1; i >= 0; i--) {
                 const orange = healthOranges[i];
                 orange.remainingMs -= deltaTime;
                 if (orange.remainingMs <= 0) {
@@ -6115,7 +6373,7 @@
                 }
             }
 
-            for (let i = goldDrops.length - 1; i >= 0; i--) {
+            if (!timeFreezeActive) for (let i = goldDrops.length - 1; i >= 0; i--) {
                 const drop = goldDrops[i];
                 drop.remainingMs -= deltaTime;
                 if (drop.remainingMs <= 0) {
@@ -6127,7 +6385,8 @@
                 }
             }
 
-            if (!onlineCoopFollower) {
+            if (!onlineCoopFollower && !timeFreezeActive) {
+                const devilEnemies = enemies.filter(enemy => enemy.model === "devil");
                 for (let i = enemies.length - 1; i >= 0; i--) {
                     let e = enemies[i];
                     const insideInfernoCone = projectiles.some(projectile =>
@@ -6137,11 +6396,10 @@
                         checkEnemyDeath(e);
                         if (e.hp <= 0) continue;
                     }
-                    e.update(deltaTime, frameScale);
-
                     const target = onlineMatchId && onlineMode === "co-op"
                         ? getOnlineCoopTarget(e.x, e.y)
                         : { user_id: communityUser?.id, x: player.x, y: player.y };
+                    e.update(deltaTime, frameScale, target, devilEnemies);
                     const contactRange = player.radius + e.radius +
                         (e.model === "spearman" ? e.radius * 0.75 : 0);
                     if (Math.hypot(target.x - e.x, target.y - e.y) < contactRange) {
@@ -6168,7 +6426,7 @@
                 }
             }
 
-            for (let i = particles.length - 1; i >= 0; i--) {
+            if (!timeFreezeActive) for (let i = particles.length - 1; i >= 0; i--) {
                 particles[i].update(frameScale);
                 if (particles[i].life <= 0) particles.splice(i, 1);
             }
@@ -6198,6 +6456,21 @@
                 ctx.fillText(`Gold: 🪙 ${infiniteCoinsEnabled ? "∞" : player.gold}`, 20, 105);
                 ctx.fillStyle = "#f3f4f6";
                 ctx.fillText(`Spell: ${spells[currentSpellKey].name} [${currentSpellKey}]`, 20, 130);
+            }
+            const cooldownRemainingMs = Math.max(
+                0,
+                spells[currentSpellKey].cooldown - (Date.now() - lastShotTime)
+            );
+            ctx.fillStyle = cooldownRemainingMs > 0 ? "#fbbf24" : "#86efac";
+            ctx.fillText(
+                cooldownRemainingMs > 0
+                    ? `Cooldown: ${(cooldownRemainingMs / 1000).toFixed(1)}s`
+                    : "Cooldown: Ready",
+                20, 155
+            );
+            if (isTimeFreezeActive()) {
+                ctx.fillStyle = "#67e8f9";
+                ctx.fillText(`TIME FROZEN [${keybinds.timeFreeze.toUpperCase()}]`, 20, 205);
             }
             if (projectileShieldRemainingMs > 0) {
                 ctx.fillStyle = "#38bdf8";
@@ -6231,6 +6504,11 @@
         function drawGameScene() {
             const camera = getMapCamera();
             const worldMouse = getWorldPosition();
+            const isVisible = (x, y, padding = 48) =>
+                x + padding >= camera.x &&
+                x - padding <= camera.x + canvas.width &&
+                y + padding >= camera.y &&
+                y - padding <= camera.y + canvas.height;
             ctx.fillStyle = "#121218";
             ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -6241,6 +6519,11 @@
             ctx.translate(-camera.x, -camera.y);
             ctx.fillStyle = "#121218";
             ctx.fillRect(0, 0, getMapWidth(), getMapHeight());
+
+            const background = getSprite("backgrounds", "default");
+            if (background) {
+                ctx.drawImage(background, 0, 0, getMapWidth(), getMapHeight());
+            }
 
             ctx.strokeStyle = "#1f1e29"; ctx.lineWidth = 1;
             const gridStartX = Math.floor(camera.x / 60) * 60;
@@ -6259,6 +6542,7 @@
             }
 
             defenses.forEach(d => {
+                if (!isVisible(d.x, d.y, d.radius + 8)) return;
                 d.draw();
                 if (Math.hypot(worldMouse.x - d.x, worldMouse.y - d.y) < d.radius + 5 && (d.range || d.type === 'bushes')) {
                     ctx.beginPath();
@@ -6272,6 +6556,7 @@
             });
 
             gasClouds.forEach(cloud => {
+                if (!isVisible(cloud.x, cloud.y, cloud.radius)) return;
                 const opacity = Math.min(0.3, cloud.remainingMs / 4000 * 0.3);
                 ctx.beginPath();
                 ctx.arc(cloud.x, cloud.y, cloud.radius, 0, Math.PI * 2);
@@ -6283,6 +6568,12 @@
             });
 
             healthOranges.forEach(orange => {
+                if (!isVisible(orange.x, orange.y, 16)) return;
+                const sprite = getSprite("items", "health-orange");
+                if (sprite) {
+                    drawSprite(sprite, orange.x, orange.y, 32, 32);
+                    return;
+                }
                 ctx.beginPath();
                 ctx.arc(orange.x, orange.y, 12, 0, Math.PI * 2);
                 ctx.fillStyle = "#f97316";
@@ -6297,6 +6588,12 @@
             });
 
             goldDrops.forEach(drop => {
+                if (!isVisible(drop.x, drop.y, 16)) return;
+                const sprite = getSprite("items", "gold");
+                if (sprite) {
+                    drawSprite(sprite, drop.x, drop.y, 32, 24);
+                    return;
+                }
                 ctx.beginPath();
                 ctx.ellipse(drop.x, drop.y + 2, 11, 8, 0, 0, Math.PI * 2);
                 ctx.fillStyle = "#b45309";
@@ -6316,9 +6613,27 @@
                 ctx.fillText("G", drop.x, drop.y + 5);
             });
 
-            particles.forEach(p => p.draw());
+            particles.forEach(p => {
+                if (isVisible(p.x, p.y, p.size)) p.draw();
+            });
 
             projectiles.forEach(p => {
+                if (!p.isEnemyBeam &&
+                    !isVisible(p.x, p.y, p.isInfernoFlame ? p.range : 12)) return;
+                const spriteName = p.isCatapultBoulder
+                    ? "boulder"
+                    : p.isToyProjectile
+                        ? "toy"
+                        : p.isGasCanister || p.isEnemyGasCanister
+                            ? "gas-canister"
+                            : p.isInfernoFlame || p.isEnemyBeam
+                                ? null
+                                : "magic";
+                const sprite = spriteName && getSprite("projectiles", spriteName);
+                if (sprite) {
+                    drawSprite(sprite, p.x, p.y, 24, 24);
+                    return;
+                }
                 ctx.beginPath();
                 if (p.isInfernoFlame) {
                     ctx.moveTo(p.x, p.y);
@@ -6363,7 +6678,9 @@
                 ctx.fill(); ctx.shadowBlur = 0; ctx.closePath();
             });
 
-            enemies.forEach(e => e.draw());
+            enemies.forEach(e => {
+                if (isVisible(e.x, e.y, e.radius + 12)) e.draw();
+            });
 
             if (onlineMatchId && onlineMatchPhase === "combat") {
                 onlineRemotePlayers.forEach(remote => {
@@ -6371,7 +6688,8 @@
                     const state = remote.game_state || {};
                     const remoteX = Number(state.x);
                     const remoteY = Number(state.y);
-                    if (!Number.isFinite(remoteX) || !Number.isFinite(remoteY)) return;
+                    if (!Number.isFinite(remoteX) || !Number.isFinite(remoteY) ||
+                        !isVisible(remoteX, remoteY, player.radius + 20)) return;
                     drawWizardKingAvatar(
                         remoteX, remoteY, 1,
                         Number.isFinite(Number(state.aim_angle))
@@ -6393,10 +6711,15 @@
                         const projectileAge = Math.max(0,
                             Date.now() - Number(projectile.created_at));
                         const framesTravelled = Math.min(360, projectileAge / (1000 / 60));
+                        const projectileX =
+                            Number(projectile.x) + Number(projectile.vx) * framesTravelled;
+                        const projectileY =
+                            Number(projectile.y) + Number(projectile.vy) * framesTravelled;
+                        if (!isVisible(projectileX, projectileY, 8)) return;
                         ctx.beginPath();
                         ctx.arc(
-                            Number(projectile.x) + Number(projectile.vx) * framesTravelled,
-                            Number(projectile.y) + Number(projectile.vy) * framesTravelled,
+                            projectileX,
+                            projectileY,
                             Math.max(2, Number(projectile.radius) || 5), 0, Math.PI * 2);
                         ctx.fillStyle = projectile.color || "#ef4444";
                         ctx.fill();
@@ -6406,15 +6729,20 @@
 
             if (sidekickUnlocked) {
                 const sidekickPosition = getSidekickPosition();
-                ctx.beginPath();
-                ctx.arc(sidekickPosition.x, sidekickPosition.y, 10, 0, Math.PI * 2);
-                ctx.fillStyle = "#0e7490";
-                ctx.fill();
-                ctx.lineWidth = 2;
-                ctx.strokeStyle = "#67e8f9";
-                ctx.stroke();
-                ctx.fillStyle = "#facc15";
-                ctx.fillRect(sidekickPosition.x - 4, sidekickPosition.y - 14, 8, 3);
+                const sprite = getSprite("companions", "sidekick");
+                if (sprite) {
+                    drawSprite(sprite, sidekickPosition.x, sidekickPosition.y, 32, 32);
+                } else {
+                    ctx.beginPath();
+                    ctx.arc(sidekickPosition.x, sidekickPosition.y, 10, 0, Math.PI * 2);
+                    ctx.fillStyle = "#0e7490";
+                    ctx.fill();
+                    ctx.lineWidth = 2;
+                    ctx.strokeStyle = "#67e8f9";
+                    ctx.stroke();
+                    ctx.fillStyle = "#facc15";
+                    ctx.fillRect(sidekickPosition.x - 4, sidekickPosition.y - 14, 8, 3);
+                }
             }
 
             drawWizardKingAvatar(player.x, player.y, 1, getPlayerAimAngle());
@@ -6488,13 +6816,13 @@
             ctx.fillStyle = "#991b1b"; ctx.beginPath(); ctx.arc(cx, cy, 14, 0, Math.PI * 2); ctx.fill();
             ctx.fillStyle = "#fff"; ctx.font = "bold 14px Georgia, serif"; ctx.textAlign = "center"; ctx.fillText("X", cx, cy + 5);
 
-            // Clicking 'X' now pauses/pauses intermission safely instead of forcing wave start
             if (mouse.clicked && Math.hypot(mouse.x - cx, mouse.y - cy) < 14) {
-                gameState = 'PAUSED';
+                togglePause();
+                return;
             }
 
             let secondsLeft = Math.ceil(intermissionFrames / 60);
-            intermissionFrames--;
+            if (!isTimeFreezeActive()) intermissionFrames--;
 
             if (intermissionFrames <= 0) {
                 initRound();
@@ -6574,13 +6902,27 @@
 
         canvas.addEventListener("click", () => {
             if (placementClick && (gameState === 'PLAYING' || gameState === 'INTERMISSION') &&
-                selectedDefenseType && !showBuildModal && !merchantPanelOpen && !devMenuOpen) {
+                selectedDefenseType && !showBuildModal && !merchantPanelOpen && !devMenuOpen &&
+                canUseEnemyStageUpgrades()) {
                 let cost = defenseCosts[selectedDefenseType];
                 if (getDefenseCount(selectedDefenseType) < defenseLimits[selectedDefenseType] && player.gold >= cost) {
                     player.gold -= cost;
                     const worldPosition = getWorldPosition();
                     defenses.push(new DefenseStructure(
                         selectedDefenseType, worldPosition.x, worldPosition.y));
+                    if (onlineMatchId && onlineMode === "co-op" &&
+                        onlineCoopWorldHostId !== communityUser?.id) {
+                        onlineDefenseBuildEvents.push({
+                            id: crypto.randomUUID(),
+                            type: selectedDefenseType,
+                            x: worldPosition.x,
+                            y: worldPosition.y,
+                            created_at: Date.now()
+                        });
+                        publishOnlineGameState(true).catch(error => {
+                            console.error("Could not share co-op tower placement.", error);
+                        });
+                    }
                     selectedDefenseType = null;
                 }
             }
@@ -6601,7 +6943,7 @@
             enemyGuide: { x: 815, y: 550, w: 230, h: 54, radius: 12 }
         };
 
-        const GAME_VERSION = "3.4";
+        const GAME_VERSION = "3.9";
         const GAME_BUILD = "character-customization-v2";
         const GAME_SHARE_URL = "https://html-coded.github.io/Spellbound/game.html";
         const appearancePalette = [
@@ -6896,6 +7238,7 @@
                 { model: "zombie", radius: 26, hp: 6500, speed: 0.050, color: "#507657" },
                 { model: "necromancer", radius: 30, hp: 7000, speed:0.075, color: "#2a0e0e"},
                 { model: "highMage", radius: 24, hp: 8000, speed: 0.040, color: "#5c116e" },
+                { model: "mrTime", radius: 30, hp: 10000, speed: 0.06, color: "#979797" },
                 { model: "champion", radius: 40, hp: 10000, speed: 0.054, color: "#1e289d" },
                 { model: "king", radius: 28, hp: 30000, speed: 0.025, color: "#7e22ce" }
             ];
@@ -7987,7 +8330,13 @@
             ctx.translate(8, 0);
             ctx.scale(toolScale, toolScale);
             ctx.translate(-14, 0);
-            switch (tool.style % 10) {
+            const wandSprite = tool.label?.includes("Wand")
+                ? getSprite("tools", "wand")
+                : null;
+            if (wandSprite) {
+                drawSprite(wandSprite, 18, -3, 36, 36);
+            } else {
+                switch (tool.style % 10) {
             case 0:
                 ctx.beginPath();
                 ctx.moveTo(13, 12);
@@ -8087,6 +8436,7 @@
                 ctx.lineTo(24, 10);
                 ctx.stroke();
                 break;
+                }
             }
             ctx.restore();
             ctx.shadowBlur = 0;
@@ -8121,6 +8471,15 @@
         }
 
         function drawWizardKingAvatar(x, y, scale = 1, angle = -Math.PI / 3) {
+            const sprite = getSprite("player", "wizard-king");
+            if (sprite) {
+                ctx.save();
+                ctx.translate(x, y);
+                ctx.scale(scale, scale);
+                drawSprite(sprite, 0, 0, 48, 58);
+                ctx.restore();
+                return;
+            }
             const muzzle = getWizardStaffMuzzle(x, y, angle);
             const normalX = -Math.sin(angle);
             const normalY = Math.cos(angle);
@@ -8867,7 +9226,9 @@
             ctx.textAlign = "center"; ctx.fillStyle = "#fff"; ctx.font = "bold 32px Georgia, serif";
             ctx.fillText("REALM PAUSED", canvas.width / 2, my + 60);
 
-            drawButton(canvas.width / 2 - 100, my + 100, 200, 45, "#5c4033", "#fff", "RESUME", () => gameState = 'PLAYING');
+            drawButton(canvas.width / 2 - 100, my + 100, 200, 45, "#5c4033", "#fff", "RESUME", () => {
+                togglePause();
+            });
             drawButton(canvas.width / 2 - 100, my + 160, 200, 45, "#991b1b", "#fff", "RESTART GAME", () => startNewGame());
             drawButton(canvas.width / 2 - 100, my + 220, 200, 45, "#4e3d2a", "#fff", "CONTROLS",
                 () => openControlsMenu('PAUSED'));
@@ -8884,7 +9245,7 @@
                 ctx.fillStyle = "#fca5a5";
                 ctx.font = "13px Georgia, serif";
                 ctx.textAlign = "center";
-                ctx.fillText("The multiplayer match continues while this menu is open.",
+                ctx.fillText("Your game is paused. Other players continue their match.",
                     canvas.width / 2, my + 465);
                 ctx.textAlign = "left";
             }
@@ -9174,7 +9535,8 @@
             const frameWorkStart = performance.now();
             const deltaTime = previousFrameTime === null ? 0 : timestamp - previousFrameTime;
             previousFrameTime = timestamp;
-            if (activeMerchant && !["MENU", "GAMEOVER", "VICTORY"].includes(gameState)) {
+            if (activeMerchant && !isTimeFreezeActive() &&
+                !["MENU", "GAMEOVER", "VICTORY"].includes(gameState)) {
                 activeMerchant.remainingMs -= deltaTime;
                 if (activeMerchant.remainingMs <= 0) {
                     activeMerchant = null;
@@ -9185,7 +9547,7 @@
             if (runTimerActive) {
                 if (gameState === 'MENU' || gameState === 'GAMEOVER' || gameState === 'VICTORY') {
                     runTimerActive = false;
-                } else {
+                } else if (!(onlineMatchId && isOnlinePauseActive()) && !isTimeFreezeActive()) {
                     runElapsedMs += deltaTime;
                 }
             }
@@ -9211,25 +9573,25 @@
                 ctx.fillStyle = "#09090e";
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
             } else if (gameState === 'CONTROLS') {
-                if (onlineMatchId) updateGame(deltaTime);
+                if (onlineMatchId && controlsReturnState !== "PAUSED") updateGame(deltaTime);
                 drawControlsMenu();
             } else if (gameState === 'DIFFICULTY') {
                 drawDifficultyMenu();
             } else if (gameState === 'AUDIO') {
-                if (onlineMatchId) updateGame(deltaTime);
+                if (onlineMatchId && audioReturnState !== "PAUSED") updateGame(deltaTime);
                 drawAudioSettings();
             } else if (gameState === 'PLAYING') {
-                if (!showBuildModal) updateGame(deltaTime);
+                if (onlineMatchId || !showBuildModal) updateGame(deltaTime);
                 drawGameScene();
             } else if (gameState === 'INTERMISSION') {
                 // Auto-pauses gameplay updates during intermission screen
                 drawIntermissionScreen();
                 if (showBuildModal) drawBuildModal();
             } else if (gameState === 'PAUSED') {
-                if (onlineMatchId) updateGame(deltaTime);
                 drawGameScene();
                 drawPauseScreen();
             } else if (gameState === 'SKILLTREE') {
+                if (onlineMatchId) updateGame(deltaTime);
                 // Auto-pauses gameplay updates while skill tree is open
                 drawGameScene();
                 drawSkillTree();
