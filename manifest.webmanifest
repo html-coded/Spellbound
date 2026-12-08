@@ -1,0 +1,10 @@
+{
+  "name": "Spellbound - King's Realm",
+  "short_name": "Spellbound",
+  "start_url": "./game.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "categories": ["education"]
+}

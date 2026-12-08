@@ -30,7 +30,10 @@ jobs:
       - name: Prepare site files
         run: |
           mkdir -p dist
-          cp index.html game.html dist/
+          cp game.html manifest.webmanifest dist/
+          if [ -f index.html ]; then
+            cp index.html dist/
+          fi
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
